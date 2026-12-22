@@ -32,6 +32,12 @@ audio + text
                                            └─→ ChiniDataset parquet
 ```
 
+## Fine-tuning other models
+
+[Drama 3 LoRA](drama3-finetune/README.md): Fish Audio's 35B MoE TTS on expressive Manglish, Malay and
+Singlish. Transcripts are rewritten to Drama 3's tag style, voices map to its speaker tokens, and the
+merged checkpoint keeps its FP8 experts.
+
 ## Evaluation
 
 ### [Low-Resource Language Test Set](low-language-testset/README.md)

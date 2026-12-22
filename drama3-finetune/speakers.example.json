@@ -1,0 +1,4 @@
+{
+  "MALE_VOICE_ID": {"id": 0, "gender": "male"},
+  "FEMALE_VOICE_ID": {"id": 1, "gender": "female"}
+}

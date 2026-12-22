@@ -1,0 +1,5 @@
+data/
+ckpt/
+runs/
+samples/
+speakers.json
