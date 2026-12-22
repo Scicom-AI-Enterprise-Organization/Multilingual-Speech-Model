@@ -7,6 +7,7 @@ ships no training code. The backbone runs its cache-less path; the tower loss re
 
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -42,6 +43,7 @@ class LoRALinear(nn.Module):
         super().__init__()
         self.base = base
         self.scaling = alpha / r
+        self.enabled = True
         self.dropout = nn.Dropout(dropout)
         device = base.weight.device
         self.lora_A = nn.Parameter(torch.empty(r, base.in_features, device=device))
@@ -54,6 +56,8 @@ class LoRALinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
+        if not self.enabled:
+            return out
         delta = F.linear(F.linear(self.dropout(x.float()), self.lora_A), self.lora_B)
         return (out.float() + delta * self.scaling).to(out.dtype)
 
@@ -77,6 +81,19 @@ def inject_lora(
     return [p for p in model.parameters() if p.requires_grad]
 
 
+@contextmanager
+def adapter_off(model: nn.Module):
+    """The model without its adapter: the reference model of a DPO run."""
+    layers = [m for m in model.modules() if isinstance(m, LoRALinear)]
+    for layer in layers:
+        layer.enabled = False
+    try:
+        yield
+    finally:
+        for layer in layers:
+            layer.enabled = True
+
+
 def enable_gradient_checkpointing(model: nn.Module) -> None:
     for layer in model.backbone.model.layers:
         inner = layer.forward
@@ -94,8 +111,12 @@ def build_rows(
     tokenizer,
     config,
     references: list[tuple[str, torch.Tensor]] = (),
+    ended: bool = True,
 ) -> tuple[torch.Tensor, int]:
-    """(rows [T, 1 + N], first supervised row): the serving prompt + audio frames + <|im_end|>."""
+    """(rows [T, 1 + N], first supervised row): the serving prompt + audio frames + <|im_end|>.
+
+    ended=False leaves <|im_end|> out: a take that was cut off never chose to stop.
+    """
     prompt = build_drama3_prompt(
         text, tokenizer, config, [t for t, _ in references], [c for _, c in references]
     )
@@ -103,7 +124,7 @@ def build_rows(
     audio = torch.cat((codes[:1] + config.semantic_start_token_id, codes)).T
     end = torch.zeros((1, prompt.shape[1]), dtype=torch.long)
     end[0, 0] = config.eos_token_id
-    return torch.cat((prompt, audio, end)), len(prompt)
+    return torch.cat((prompt, audio, end) if ended else (prompt, audio)), len(prompt)
 
 
 def collate(samples: list[tuple[torch.Tensor, int]]) -> dict:
@@ -119,11 +140,10 @@ def collate(samples: list[tuple[torch.Tensor, int]]) -> dict:
 # ---------------------------------------------------------------- loss
 
 
-def compute_losses(model, batch: dict, eos_weight: float = 1.0) -> dict[str, torch.Tensor]:
-    """Mean CE of the main token (semantic code or <|im_end|>) and of residual codes 1..N-1.
-
-    eos_weight counts each <|im_end|> that many times: it is one token against ~100 frames. Only the assistant turn is supervised; reference audio is context.
-    """
+def token_losses(model, batch: dict) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Per sample: NLL of each main token (semantic code or <|im_end|>), which of them are
+    <|im_end|>, and NLL of residual codes [N - 1, frames]. Only the assistant turn is scored;
+    reference audio is context."""
     backbone, tower = model.backbone, model.audio_decoder
     rows = batch["rows"].to(tower.device, non_blocking=True)
     size, length, width = rows.shape
@@ -137,11 +157,11 @@ def compute_losses(model, batch: dict, eos_weight: float = 1.0) -> dict[str, tor
         h, frames, following = hidden[b, : end - 1], rows[b, : end - 1], rows[b, 1:end]
         main_hidden.append(h[start - 1 :])
         main_labels.append(following[start - 1 :, 0])
-        # Row p is labelled with frame p + 1; the last row's label is <|im_end|> (no codes).
+        # Row p is labelled with frame p + 1; an <|im_end|> label has no codes.
         positions = torch.arange(end - 1, device=rows.device)
         semantic = tower.is_semantic(following[:, 0])
         state = tower.run_shared(h, following[:, 1], semantic, positions, frames)
-        supervised = slice(start - 1, end - 2)
+        supervised = slice(start - 1, end - 1 - int(following[-1, 0] == tower.eos_id))
         per_book = []
         for k, (layer, head) in enumerate(
             zip(tower.residual_layers, tower.codebook_heads)
@@ -158,11 +178,21 @@ def compute_losses(model, batch: dict, eos_weight: float = 1.0) -> dict[str, tor
     labels = torch.cat(main_labels)
     logits = backbone.compute_logits(torch.cat(main_hidden)).float()
     main = F.cross_entropy(logits, labels.to(logits.device), reduction="none")
-    is_end = labels == tower.eos_id
+    counts = [len(x) for x in main_labels]
+    return list(zip(main.split(counts), (labels == tower.eos_id).split(counts), code_losses))
+
+
+def compute_losses(model, batch: dict, eos_weight: float = 1.0) -> dict[str, torch.Tensor]:
+    """Mean CE of the main token and of residual codes 1..N-1.
+
+    eos_weight counts each <|im_end|> that many times: it is one token against ~100 frames.
+    """
+    samples = token_losses(model, batch)
+    main, is_end, codes = (torch.cat(x, dim=-1) for x in zip(*samples))
     weights = torch.where(is_end, eos_weight, 1.0)
     return {
         "main": (main * weights).sum() / weights.sum(),
-        "codes": torch.cat(code_losses, dim=1).mean(),
+        "codes": codes.mean(),
         "semantic": main[~is_end].mean().detach(),
         "eos": main[is_end].mean().detach(),
     }

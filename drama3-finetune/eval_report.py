@@ -102,6 +102,11 @@ def file_id(line_id: str, seed: int) -> str:
     return f"{re.sub(r'[^A-Za-z0-9-]', '_', line_id)}.{seed}"
 
 
+def swapped(similarity: dict[str, float], speaker: int) -> bool:
+    """The clip is nearer another speaker than its own. The average similarity hides these."""
+    return max(similarity, key=similarity.get) != str(speaker)
+
+
 def summarize(folder: Path, lines: dict[str, dict], asr: str, tagger: str) -> dict:
     data = {m: json.loads((folder / f"{m}.json").read_text()) for m in ("finish", "asr", "spk", "mos", "length")}
     refs, hyps, hit, false, over = [], [], [], [], []
@@ -119,10 +124,12 @@ def summarize(folder: Path, lines: dict[str, dict], asr: str, tagger: str) -> di
             false.append(any(e in heard[tagger] for e in EMOTIONS))
         over.append(finish in ("length", "empty") or data["length"][name][1] > 1)
     spk = [data["spk"][n][str(lines[n]["speaker_id"])] for n in data["spk"]]
+    swap = [swapped(data["spk"][n], lines[n]["speaker_id"]) for n in data["spk"]]
     out = {
         "cer": jiwer.cer(refs, hyps), "wer": jiwer.wer(refs, hyps), "spk": np.mean(spk),
         "mos": np.mean(list(data["mos"].values())), "tag": np.mean(hit) if hit else 0.0,
         "false": np.mean(false) if false else 0.0, "over": np.mean(over),
+        "swap": np.mean(swap),
     }  # fmt: skip
     out["score"] = np.mean([1 - out["cer"], out["spk"], out["mos"] / 5, out["tag"]])
     return {k: float(v) for k, v in out.items()} | {"clips": len(refs)}
@@ -141,7 +148,7 @@ def main() -> None:
     table = {d.name: summarize(d, lines, args.asr, args.tagger) for d in done}
     if args.json:
         args.json.write_text(json.dumps(table, indent=1))
-    keys = ["score", "cer", "wer", "spk", "mos", "tag", "false", "over", "clips"]
+    keys = ["score", "cer", "wer", "spk", "mos", "tag", "false", "over", "swap", "clips"]
     print(f"{'config':34s}" + "".join(f"{k:>8s}" for k in keys))
     for name, row in sorted(table.items(), key=lambda x: -x[1]["score"]):
         print(f"{name:34s}" + "".join(f"{row[k]:8d}" if k == "clips" else f"{row[k]:8.3f}" for k in keys))

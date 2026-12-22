@@ -40,8 +40,8 @@ no reference clip and no server change. `speakers.json` is not in git:
 | `MALE_VOICE_ID` | `<\|speaker:0\|> [warm, Malaysian accent] …` | male; also what an untagged request gets |
 | `FEMALE_VOICE_ID` | `<\|speaker:1\|> [warm, Malaysian accent] …` | female |
 
-30% of samples (`--ref-prob`) also get another clip of the same speaker as `[Reference 1]`, to keep
-reference cloning in training.
+30% of samples (`--ref-prob`) also get another clip of the same speaker as `[Reference 1]`. With two
+speakers this does not keep voice cloning (see below).
 
 ## Training
 
@@ -78,22 +78,63 @@ python eval_report.py eval/dev --lines dev.jsonl
 (TitaNet), SOTA-MOS and dead air. Pick on lines that were never voiced; `<data>/test_ids.txt` lists the
 rows that neither train nor select, and those are only for the final comparison.
 
-120 development lines, first run at step 700 (full strength: step 500):
+**Strength**, 120 development lines, first run (`--r 32 --lr 1e-4`, untrimmed clips) at step 700:
 
-| | CER | speaker | MOS | style heard | dead air |
+| | CER | speaker | MOS | style heard | dead air | male lines in the female voice |
+|---|---|---|---|---|---|---|
+| Drama 3 | 0.044 | 0.257 | 2.80 | 0.57 | 1% | |
+| audio decoder only | 0.036 | 0.358 | 2.90 | 0.54 | 0% | |
+| 50% strength | 0.030 | 0.551 | 3.08 | 0.36 | 2% | 31 of 60 |
+| 70% strength | 0.036 | 0.716 | 3.07 | 0.36 | 8% | 1 of 60 |
+| full strength (step 500) | 0.031 | 0.771 | 3.07 | 0.26 | 13% | 0 of 60 |
+
+Below about 70% the male voice slips into the female one. The average similarity hides it, so
+`eval_report.py` counts it (`swap`).
+
+**Runs**, the same lines, three takes each (360 clips), all but the last on trimmed clips with
+`--eos-weight 5`:
+
+| | CER | speaker | style heard | dead air | swaps of 360 |
 |---|---|---|---|---|---|
-| Drama 3 | 0.044 | 0.257 | 2.80 | 0.57 | 1% |
-| audio decoder only | 0.036 | 0.358 | 2.90 | 0.54 | 0% |
-| backbone only | 0.035 | 0.700 | 2.99 | 0.28 | 11% |
-| 50% strength | 0.030 | 0.551 | 3.08 | 0.36 | 2% |
-| 70% strength | 0.036 | 0.716 | 3.07 | 0.36 | 8% |
-| full strength | 0.031 | 0.771 | 3.07 | 0.26 | 13% |
+| **`--r 64 --lr 2e-4`, 70%** (released) | 0.032 | 0.725 | 0.35 | 0.6% | 1 |
+| `--r 32 --lr 3e-4`, 70% | 0.030 | 0.726 | 0.34 | 0% | 1 |
+| `--r 64 --lr 2e-4`, 60%, audio decoder 100% | 0.030 | 0.700 | 0.38 | 0% | 12 |
+| first run + 1 epoch on trimmed clips, 70% | 0.031 | 0.710 | 0.35 | 0.8% | 2 |
+| first run, step 700, 70% | 0.035 | 0.702 | 0.37 | 11.9% | 6 |
+
+**Final test** of the released merge, 50 held-out rows, three takes each:
+
+| | CER | WER | speaker | MOS | style heard | dead air | swap |
+|---|---|---|---|---|---|---|---|
+| Drama 3 | 0.034 | 0.125 | 0.285 | 2.81 | 0.49 | 0% | |
+| released | 0.031 | 0.108 | 0.730 | 3.10 | 0.37 | 0% | 0 of 150 |
+| original recordings | 0.041 | 0.129 | 0.716 | 3.05 | 0.37 | 16% | 0 of 50 |
+
+**The fine-tune does not clone.** Given a clip of an unseen speaker it answers in one of its two voices
+(similarity to the clip 0.19-0.25; the original Drama 3 0.64), although `--ref-prob` showed it references:
+they were always of the same two people. Cloning needs many speakers in training.
 
 `Expressive-Tags-Whisper-Large-V3` heard clips like these in training, so `Melati-Tags` is the judge.
 Style heard rests on 69 tags: a gap under about 0.1 is noise.
 
+## Preference tuning (`train_dpo.py`)
+
+DPO on pairs of the merged model's own takes, a new LoRA against the same model with that LoRA off:
+
+```bash
+python train_dpo.py --base merged --pairs pairs/turns --out runs/dpo
+```
+
+A pair row has the exact prompt, `accept_codes` / `reject_codes` `[10, frames]` and `split`; see the file's
+header. A conversation is one prompt with several speaker lines, so it needs nothing special. Takes with a
+residual code of 1,024 or more are skipped: the model can sample them, the codec has no such entry. Make
+the pairs with the same weights as `--base`, and check that the server really loaded them.
+
+Only a 30-step trial has run on the real model: it trains, and whether it helps is not known yet.
+
 `test_finetune.py` runs on a CPU: the training loss equals the NLL of Fish's cached serving path, the
-merged checkpoint equals the adapter with experts byte-identical, and resume is exact.
+merged checkpoint equals the adapter with experts byte-identical, and resume is exact. DPO starts
+equal to its reference and learns to prefer the accepted takes.
 
 ## Licence
 

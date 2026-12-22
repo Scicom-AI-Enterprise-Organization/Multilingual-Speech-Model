@@ -18,10 +18,11 @@ from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 import lora
+import train_dpo
 import train_lora
 from drama3_style import prompt_text, to_drama3
 from eval_generate import Weights
-from eval_report import best_reading, words
+from eval_report import best_reading, swapped, words
 from fish_speech.models.text2semantic.fish_omni import generate as g
 from fish_speech.models.text2semantic.fish_omni import tower as tower_module
 from fish_speech.models.text2semantic.fish_omni.backbone import FishOmniBackbone
@@ -464,3 +465,74 @@ def test_numbers_are_scored_as_read():
     )
     # A wrong number stays wrong.
     assert best_reading(reference, "My number is 013, 921, flat 309.", "english") != reference
+
+
+def test_adapter_off_and_cut_off_takes(ckpt):
+    model = load(ckpt)
+    full = lora.build_rows("w9", random_codes(20, 3), model.tokenizer, model.config)
+    cut = lora.build_rows("w9", random_codes(20, 3), model.tokenizer, model.config, ended=False)
+    with torch.no_grad():
+        (main, is_end, codes), (main_cut, no_end, codes_cut) = lora.token_losses(
+            model, lora.collate([full, cut])
+        )
+        assert is_end.sum() == 1 and not no_end.any()
+        assert torch.allclose(main[:-1], main_cut, atol=1e-5)  # the same frames, minus the stop
+        assert torch.allclose(codes, codes_cut, atol=1e-5)
+        lora.inject_lora(model, r=4, alpha=8, dropout=0.0, targets="all")
+        for n, p in model.named_parameters():
+            if n.endswith("lora_B"):
+                p.normal_(std=0.1)
+        batch = lora.collate([full])
+        with lora.adapter_off(model):
+            assert torch.allclose(lora.token_losses(model, batch)[0][0], main, atol=1e-5)
+        assert not torch.allclose(lora.token_losses(model, batch)[0][0], main, atol=1e-2)
+
+
+def pair_file(folder, rows):
+    folder.mkdir()
+    for row in rows:
+        for side in ("accept", "reject"):
+            row[f"{side}_codes"] = row[f"{side}_codes"].tolist()
+    pq.write_table(pa.Table.from_pylist(rows), folder / "a.parquet")
+
+
+def test_dpo_prefers_the_accepted_takes(ckpt, tmp_path):
+    rows = [
+        dict(
+            expressive_transcription=f"<|speaker:0|> w{5 + i % 3} w7\n<|speaker:1|> w8",  # two turns
+            accept_codes=random_codes(12 + i, i),
+            reject_codes=random_codes(16 + i, 50 + i),
+            reject_finish_reason="length" if i == 1 else "eos",
+            accept_made_with_reference_clips=i == 2,
+            split="train" if i < 8 else "test",
+        )
+        for i in range(10)
+    ]
+    rows.append({**rows[0], "accept_codes": random_codes(12, 0).clone()})
+    rows[-1]["accept_codes"][2, 3] = 4000  # not a code of that codebook
+    pair_file(tmp_path / "pairs", rows)
+    model = load(ckpt)
+    pairs = train_dpo.load_pairs([tmp_path / "pairs"], model.config, 100)
+    assert (len(pairs["train"]), len(pairs["test"])) == (8, 2)
+    assert [e for _, _, (_, e) in pairs["train"]].count(False) == 1
+    fewer = train_dpo.load_pairs([tmp_path / "pairs"], model.config, 100, skip_reference_made=True)
+    assert len(fewer["train"]) == 7
+
+    args = train_dpo.parse_args(
+        ["--base", "-", "--pairs", "-", "--out", str(tmp_path), "--device", "cpu"]
+        + "--r 4 --alpha 8 --lr 1e-2 --warmup 1 --batch-rows 600 --accum 1 --log-every 1".split()
+        + "--max-steps 12 --eval-every 6 --sft-weight 0".split()
+    )
+    batches = train_dpo.pair_batches(pairs["train"], 600, "0")
+    assert sorted(id(p) for b in batches for p in b) == sorted(id(p) for p in pairs["train"])
+    train_dpo.train(model, pairs, args)
+    log = [json.loads(line) for line in open(tmp_path / "log.jsonl")]
+    assert abs(log[0]["test_margin"]) < 1e-3  # the policy starts as its reference
+    assert log[0]["test_dpo"] == pytest.approx(np.log(2), abs=1e-3)
+    steps = [m for m in log if "dpo" in m]
+    assert steps[-1]["margin"] > 1 and steps[-1]["dpo"] < steps[0]["dpo"]
+    assert (tmp_path / "step-12" / "adapter.safetensors").exists()
+
+
+def test_swapped_voice():
+    assert swapped({"0": 0.3, "1": 0.6}, 0) and not swapped({"0": 0.3, "1": 0.6}, 1)
