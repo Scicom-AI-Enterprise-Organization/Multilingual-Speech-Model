@@ -28,6 +28,7 @@ Put new work in `README.md` or an area README, not back into V1.
 | `tts-evaluation/`, `vc-evaluation/` | 76-language CER/MOS and speaker-similarity benchmarks vs Dia/Orpheus/Chatterbox/Fish/Qwen3-TTS |
 | `low-language-testset/` | long-tail test set: the 50 lowest-resource languages of `malaysia-ai/Multilingual-TTS`, 25 utterances each (audio + NeuCodec tokens + normalized text) → `malaysia-ai/Low-Language-TTS`. Reads remote parquet column-pruned and pulls zip members by range request — nothing is bulk-downloaded. **Own README — read it before changing the language-selection gates** |
 | `vc-rl/grpo_async_vllm.py` | async GRPO trainer (7 DDP ranks + 1 dedicated vLLM rank, NCCL weight sync). **Reward is still `example_reward_fn` placeholder** — the intended reward is TitaNet similarity + (1−CER) + DNSMOS, reusable from `vc-evaluation/` + `dnsmos/` |
+| `drama3-finetune/` | LoRA on `fishaudio/drama-3` (not our Qwen3 models): ElevenLabs tags → Drama 3 style (`drama3_style.py`, unknown tag = error), `speaker_name` → `<\|speaker:N\|>` via `speakers.json`, trainer on fish-speech's own model, FP8-preserving merge. Trains with experts dequantized (FP8 kernels have no backward), so ~73 GB before activations. `test_finetune.py` runs on CPU |
 | `hyperparameter_search.py` + `qwen3_optimizer_search.py` | optimizer/LR sweep harness — adamw, muon, shampoo, soap, lion, ademamix (hybrid ones share Muon's 2D-hidden/AdamW split); resumes via `search_state/`, ranks by last-10-step loss (see README_V1 ablation section) |
 
 ## Facts that shape decisions
