@@ -36,6 +36,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--codes-weight", type=float, default=1.0)
+    p.add_argument("--eos-weight", type=float, default=1.0)
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--max-steps", type=int, default=0, help="overrides --epochs")
     p.add_argument(
@@ -50,8 +51,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     p.add_argument("--grad-checkpointing", action="store_true")
     p.add_argument("--eval-every", type=int, default=100)
+    p.add_argument("--keep-all", action="store_true", help="keep every eval's adapter, to merge")
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--init", help="adapter to start from: same --r, --alpha and --targets")
     p.add_argument("--resume", action="store_true", help="continue from <out>/last")
     p.add_argument("--wandb", help="W&B project")
     p.add_argument("--device", default="cuda:0")
@@ -71,7 +74,9 @@ def load_rows(folder: Path) -> dict[str, list[dict]]:
     files = sorted(folder.glob("*.parquet"))
     if not files:
         raise SystemExit(f"no parquet in {folder}; run prepare_data.py first")
-    splits, dropped = {"train": [], "val": []}, 0
+    splits, dropped = {"train": [], "val": [], "test": []}, 0
+    test_ids = folder / "test_ids.txt"  # optional; these rows never train and never select
+    test = set(test_ids.read_text().split()) if test_ids.exists() else set()
     for file in files:
         for row in pq.read_table(file).to_pylist():
             seconds = row["frames"] / FRAMES_PER_SECOND
@@ -82,7 +87,7 @@ def load_rows(folder: Path) -> dict[str, list[dict]]:
                 -1, row["frames"]
             )
             row["codes"] = torch.from_numpy(codes.copy())
-            splits[row["split"]].append(row)
+            splits["test" if row["id"] in test else row["split"]].append(row)
     print(f"dropped {dropped} clips too short for their text", flush=True)
     return splits
 
@@ -205,6 +210,8 @@ def train(model, splits, args, rank=0, world=1) -> dict[str, float]:
     )
     step, epoch, cursor, best = 0, 0, 0, {"val_semantic": float("inf")}
     last = args.out / "last"
+    if args.init and not args.resume:
+        lora.load_lora_weights(model, args.init)
     if args.resume:
         lora.load_lora_weights(model, last)
         state = torch.load(last / "trainer.pt", map_location="cpu", weights_only=True)
@@ -244,7 +251,7 @@ def train(model, splits, args, rank=0, world=1) -> dict[str, float]:
             g["lr"] = lr
         logged = torch.zeros(3, device=device)
         for batch in mine:
-            losses = lora.compute_losses(model, lora.collate(batch))
+            losses = lora.compute_losses(model, lora.collate(batch), args.eos_weight)
             loss = losses["main"] + args.codes_weight * losses["codes"]
             (loss / args.accum).backward()
             logged += (
@@ -289,6 +296,8 @@ def train(model, splits, args, rank=0, world=1) -> dict[str, float]:
             if rank == 0:
                 if improved:
                     lora.save_adapter(model, args.out / "best", {**meta, **metrics})
+                if args.keep_all:
+                    lora.save_adapter(model, args.out / f"step-{step}", {**meta, **metrics})
                 lora.save_adapter(model, last, {**meta, **metrics})
                 torch.save(
                     {

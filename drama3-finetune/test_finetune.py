@@ -8,6 +8,9 @@ import json
 import os
 from types import SimpleNamespace
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,12 +20,15 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 import lora
 import train_lora
 from drama3_style import prompt_text, to_drama3
+from eval_generate import Weights
+from eval_report import best_reading, words
 from fish_speech.models.text2semantic.fish_omni import generate as g
 from fish_speech.models.text2semantic.fish_omni import tower as tower_module
 from fish_speech.models.text2semantic.fish_omni.backbone import FishOmniBackbone
 from fish_speech.models.text2semantic.fish_omni.config import FishOmniConfig
 from fish_speech.models.text2semantic.fish_omni.model import FishOmniModel
 from merge_lora import merge
+from prepare_data import trim_silence
 
 M = "[Malaysian English accent, Manglish]"
 START, BOOK, BOOKS, EOS, HIDDEN = 32, 16, 4, 2, 128
@@ -295,6 +301,9 @@ def test_train_merge_serve(ckpt, tmp_path):
             assert torch.allclose(
                 lora.compute_losses(applied, batch)[key], expected[key], atol=1e-4
             )
+    private = json.loads((out / "last" / "adapter_config.json").read_text())["speakers"]
+    shipped = (tmp_path / "merged" / "speakers.json").read_text()
+    assert "<|speaker:0|>" in shipped and not any(name in shipped for name in private)
     a, b = (load_file(str(d / "model.safetensors")) for d in (ckpt, tmp_path / "merged"))
     assert a.keys() == b.keys()
     for key in a:
@@ -364,3 +373,94 @@ def test_real_tokenizer():
         assert ids.count(tokenizer.token_to_id(f"<|speaker:{index}|>")) == 1
         assert text in tokenizer.decode(ids, skip_special_tokens=False)
         assert rows[start:, 0].tolist() == [248099] * 3 + [248046]
+
+
+def test_combined_adapter_is_the_weighted_sum(ckpt, tmp_path):
+    paths = []
+    for seed in (0, 1):
+        torch.manual_seed(seed)
+        model = load(ckpt)
+        for p in lora.inject_lora(model, r=4, alpha=8, dropout=0.0, targets="all"):
+            torch.nn.init.normal_(p, std=0.01)
+        paths.append(tmp_path / f"a{seed}")
+        lora.save_adapter(model, paths[-1], {"r": 4, "alpha": 8, "speakers": {}})
+    lora.combine_adapters([(paths[0], 0.7), (paths[1], 0.5)], tmp_path / "sum")
+    one, two, both = (lora.adapter_deltas(p) for p in (*paths, tmp_path / "sum"))
+    assert both.keys() == one.keys()
+    for name, (b, a) in both.items():
+        want = 0.7 * one[name][0] @ one[name][1] + 0.5 * two[name][0] @ two[name][1]
+        torch.testing.assert_close(b @ a, want)
+    lora.combine_adapters([(paths[0], 1.0, r"^backbone")], tmp_path / "part")
+    part = lora.adapter_deltas(tmp_path / "part")
+    assert part.keys() == {n for n in one if n.startswith("backbone")} and len(part) < len(one)
+    # The in-place switch used for scoring must land on the same weights and undo itself.
+    model = load(ckpt)
+    before = {n: p.clone() for n, p in model.named_parameters()}
+    switch = Weights(model)
+    switch.set([[paths[0], 0.7], [paths[1], 0.5]])
+    merged = load(ckpt)
+    lora.apply_adapter(merged, tmp_path / "sum")
+    for (n, p), q in zip(model.named_parameters(), merged.parameters()):
+        torch.testing.assert_close(p, q, msg=n)
+    switch.set([])
+    assert all(torch.equal(p, before[n]) for n, p in model.named_parameters())
+
+
+def test_init_starts_from_the_adapter(ckpt, tmp_path):
+    first = run_args(tmp_path / "a", "--max-steps", "4", "--eval-every", "4", "--keep-all")
+    train_lora.train(load(ckpt), data_rows(), first)
+    assert (tmp_path / "a" / "step-4" / "adapter.safetensors").exists()
+    end = json.loads((tmp_path / "a" / "log.jsonl").read_text().splitlines()[-1])
+    second = run_args(tmp_path / "b", "--max-steps", "1", "--init", str(tmp_path / "a" / "last"))
+    train_lora.train(load(ckpt), data_rows(), second)
+    start = json.loads((tmp_path / "b" / "log.jsonl").read_text().splitlines()[0])
+    assert start["step"] == 0 and abs(start["val_main"] - end["val_main"]) < 1e-5
+
+
+def test_eos_weight(ckpt):
+    model, rows = load(ckpt), data_rows()["train"][:3]
+    batch = lora.collate(
+        [lora.build_rows("hi there", r["codes"], model.tokenizer, model.config) for r in rows]
+    )
+    with torch.no_grad():
+        plain, heavy = (lora.compute_losses(model, batch, w) for w in (1.0, 5.0))
+    frames, ends = sum(r["codes"].shape[1] for r in rows), len(rows)
+    for losses, w in ((plain, 1), (heavy, 5)):
+        want = (losses["semantic"] * frames + w * losses["eos"] * ends) / (frames + w * ends)
+        torch.testing.assert_close(losses["main"], want)
+
+
+def test_test_rows_leave_the_training_pool(tmp_path):
+    codes = torch.zeros(10, 50, dtype=torch.int16).numpy().tobytes()
+    rows = [
+        dict(id=f"s/{i}", split=s, transcription="hi", frames=50, codes=codes)
+        for i, s in enumerate(["train", "val", "val"])
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "a.parquet")
+    (tmp_path / "test_ids.txt").write_text("s/2\n")
+    splits = train_lora.load_rows(tmp_path)
+    assert {k: [r["id"] for r in v] for k, v in splits.items()} == {
+        "train": ["s/0"], "val": ["s/1"], "test": ["s/2"]
+    }
+
+
+def test_trim_silence():
+    rate = 1000
+    sound = np.full(500, 0.1, dtype=np.float32)
+    quiet = lambda n: np.zeros(n, dtype=np.float32)
+    assert len(trim_silence(np.concatenate([quiet(300), sound, quiet(2000)]), rate)) == 650
+    assert len(trim_silence(np.concatenate([quiet(20), sound, quiet(30)]), rate)) == 550
+    assert len(trim_silence(quiet(400), rate)) == 400
+    # A pause inside the line stays.
+    assert len(trim_silence(np.concatenate([sound, quiet(900), sound]), rate)) == 1900
+
+
+def test_numbers_are_scored_as_read():
+    reference = words("My number is zero one three, nine two two, flat three hundred and nine.", "english")
+    heard = best_reading(reference, "My number is 013922, flat 309.", "english")
+    assert heard == reference
+    assert best_reading(words("Baki seratus sembilan puluh lima", "malay"), "Baki 195", "malay") == (
+        "baki seratus sembilan puluh lima"
+    )
+    # A wrong number stays wrong.
+    assert best_reading(reference, "My number is 013, 921, flat 309.", "english") != reference

@@ -53,6 +53,20 @@ def standardize(row: dict, speakers: dict[str, int]) -> dict:
     }
 
 
+def trim_silence(wave: np.ndarray, rate: int) -> np.ndarray:
+    """Cut dead air at both ends, keeping 50 ms before and 100 ms after the sound.
+
+    Clips that end in silence teach the model to go on in silence: it says the line, then misses
+    <|im_end|> for seconds.
+    """
+    hop = rate // 100
+    level = np.sqrt((wave[: len(wave) // hop * hop].reshape(-1, hop) ** 2).mean(axis=1))
+    loud = np.nonzero(level > 0.005)[0]  # about -46 dBFS; a whisper sits near 0.07
+    if not len(loud):
+        return wave
+    return wave[max(0, loud[0] - 5) * hop : (loud[-1] + 11) * hop]
+
+
 class Encoder:
     """Same path as fish-speech's reference encoding: mono, 44.1 kHz, no loudness change."""
 
@@ -61,6 +75,7 @@ class Encoder:
         from fish_speech.models.dac.inference import load_model
 
         self.torch, self.device = torch, device
+        self.seconds = self.cut = 0.0
         self.codec = load_model("modded_dac_vq", path, device=device)
 
     def __call__(self, audio_bytes: bytes) -> np.ndarray:
@@ -69,7 +84,11 @@ class Encoder:
 
         torch = self.torch
         wave, rate = sf.read(io.BytesIO(audio_bytes), dtype="float32", always_2d=True)
-        wave = torch.from_numpy(wave.mean(axis=1))[None]
+        wave = wave.mean(axis=1)
+        kept = trim_silence(wave, rate)
+        self.seconds += len(wave) / rate
+        self.cut += (len(wave) - len(kept)) / rate
+        wave = torch.from_numpy(kept.copy())[None]
         if rate != self.codec.sample_rate:
             wave = torchaudio.functional.resample(wave, rate, self.codec.sample_rate)
         lengths = torch.tensor([wave.shape[-1]], device=self.device)
@@ -135,6 +154,8 @@ def main() -> None:
         review += [(subset, r) for r in rows]
         if encoder:
             pq.write_table(pa.Table.from_pylist(rows), args.out / f"{subset}.parquet")
+    if encoder:
+        print(f"{encoder.cut / 60:.0f} min of silence cut from {encoder.seconds / 3600:.1f} h")
     print(f"{len(review)} rows;", collections.Counter(r["split"] for _, r in review))
     for tag, count in tags.most_common():
         print(f"  {count:5d}  {tag}")

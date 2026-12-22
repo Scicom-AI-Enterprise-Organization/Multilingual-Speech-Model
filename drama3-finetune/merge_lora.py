@@ -55,7 +55,12 @@ def merge(base: Path, adapter: Path, out: Path, device: str = "cpu") -> int:
         raise SystemExit(f"keys not in the checkpoint: {sorted(pending)[:4]}")
     (out / "NOTICE").write_text(NOTICE)
     meta = json.loads((adapter / "adapter_config.json").read_text())
-    (out / "speakers.json").write_text(json.dumps(meta["speakers"], indent=2))
+    # The adapter's config holds the private speaker_name values: ship the tokens only.
+    tokens = {
+        f"<|speaker:{v['id']}|>": {k: x for k, x in v.items() if k != "id"}
+        for v in meta["speakers"].values()
+    }
+    (out / "speakers.json").write_text(json.dumps(tokens, indent=2))
     return len(deltas)
 
 

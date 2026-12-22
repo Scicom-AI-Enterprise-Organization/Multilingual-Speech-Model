@@ -27,6 +27,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--n", type=int, default=16)
     parser.add_argument("--text", action="append", help='extra line, "speaker_name|[tag] words"')
+    parser.add_argument("--text-file", type=Path, help="one --text per line")
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.7)
     parser.add_argument("--device", default="cuda:0")
@@ -42,7 +43,10 @@ def main() -> None:
         (prompt_text(r["speaker_id"], r["drama3_transcription"]), r["codes"]) for r in rows
     ]
     speakers = load_speakers()
-    for extra in args.text or ():
+    extras = args.text or []
+    if args.text_file:
+        extras += args.text_file.read_text().splitlines()
+    for extra in extras:
         name, _, text = extra.partition("|")
         lines.append((prompt_text(speakers[name], text), None))
 

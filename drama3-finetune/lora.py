@@ -119,10 +119,10 @@ def collate(samples: list[tuple[torch.Tensor, int]]) -> dict:
 # ---------------------------------------------------------------- loss
 
 
-def compute_losses(model, batch: dict) -> dict[str, torch.Tensor]:
+def compute_losses(model, batch: dict, eos_weight: float = 1.0) -> dict[str, torch.Tensor]:
     """Mean CE of the main token (semantic code or <|im_end|>) and of residual codes 1..N-1.
 
-    Only the assistant turn is supervised; reference audio is context.
+    eos_weight counts each <|im_end|> that many times: it is one token against ~100 frames. Only the assistant turn is supervised; reference audio is context.
     """
     backbone, tower = model.backbone, model.audio_decoder
     rows = batch["rows"].to(tower.device, non_blocking=True)
@@ -159,8 +159,9 @@ def compute_losses(model, batch: dict) -> dict[str, torch.Tensor]:
     logits = backbone.compute_logits(torch.cat(main_hidden)).float()
     main = F.cross_entropy(logits, labels.to(logits.device), reduction="none")
     is_end = labels == tower.eos_id
+    weights = torch.where(is_end, eos_weight, 1.0)
     return {
-        "main": main.mean(),
+        "main": (main * weights).sum() / weights.sum(),
         "codes": torch.cat(code_losses, dim=1).mean(),
         "semantic": main[~is_end].mean().detach(),
         "eos": main[is_end].mean().detach(),
@@ -196,8 +197,13 @@ def load_lora_weights(model: nn.Module, path: str | Path) -> None:
             parameter.copy_(state[name])
 
 
-def adapter_deltas(path: str | Path) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-    """module name -> (scaled B, A); the weight delta is their product."""
+def adapter_deltas(
+    path: str | Path, only: str = ""
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """module name -> (scaled B, A); the weight delta is their product.
+
+    only: a regex the module name must contain, to take part of an adapter.
+    """
     path = Path(path)
     meta = json.loads((path / "adapter_config.json").read_text())
     state = load_file(str(path / "adapter.safetensors"))
@@ -205,8 +211,28 @@ def adapter_deltas(path: str | Path) -> dict[str, tuple[torch.Tensor, torch.Tens
     return {
         name[: -len(".lora_A")]: (state[name[:-1] + "B"] * scaling, state[name])
         for name in state
-        if name.endswith(".lora_A")
+        if name.endswith(".lora_A") and re.search(only, name)
     }
+
+
+def combine_adapters(parts: list[tuple], out: str | Path) -> None:
+    """Weighted sum of adapters' deltas as one adapter: the ranks add up, nothing is approximated.
+
+    parts: (path, weight) or (path, weight, only), see adapter_deltas.
+    """
+    loaded = [(adapter_deltas(path, *only), weight) for path, weight, *only in parts]
+    names = sorted(set().union(*(deltas for deltas, _ in loaded)))
+    state = {}
+    for name in names:
+        pairs = [(d[name], w) for d, w in loaded if name in d]
+        state[f"{name}.lora_A"] = torch.cat([a for (_, a), _ in pairs]).contiguous()
+        state[f"{name}.lora_B"] = torch.cat([b * w for (b, _), w in pairs], dim=1).contiguous()
+    meta = json.loads((Path(parts[0][0]) / "adapter_config.json").read_text())
+    meta |= {"r": 1, "alpha": 1, "combined": [[str(p), *rest] for p, *rest in parts]}
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    save_file(state, str(out / "adapter.safetensors"))
+    (out / "adapter_config.json").write_text(json.dumps(meta, indent=2))
 
 
 @torch.no_grad()

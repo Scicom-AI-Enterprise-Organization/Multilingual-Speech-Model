@@ -3,3 +3,4 @@ ckpt/
 runs/
 samples/
 speakers.json
+claude-ping*.json
